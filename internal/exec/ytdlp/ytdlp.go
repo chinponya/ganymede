@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	osExec "os/exec"
+	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +22,41 @@ import (
 
 type YtDlpOptions struct {
 	Cookies []YtDlpCookie
+	// SourceProber enables discovery of a source rendition that the Twitch
+	// playlist API withholds. Nil disables discovery.
+	SourceProber SourceProber
+}
+
+// SourceProber reports the video height and frame rate of an HLS media playlist.
+type SourceProber interface {
+	ProbeSource(ctx context.Context, playlistURL string) (height int, fps int, err error)
+}
+
+// VideoQuality is a selectable quality. DirectURL is set for a discovered
+// source rendition, which must be downloaded from that URL rather than through
+// the platform extractor.
+type VideoQuality struct {
+	ID        string
+	DirectURL string
+}
+
+// QualityIDs returns the IDs of the given qualities in order.
+func QualityIDs(qualities []VideoQuality) []string {
+	ids := make([]string, 0, len(qualities))
+	for _, q := range qualities {
+		ids = append(ids, q.ID)
+	}
+	return ids
+}
+
+// FindQuality returns the quality with the given ID.
+func FindQuality(qualities []VideoQuality, id string) (VideoQuality, bool) {
+	for _, q := range qualities {
+		if q.ID == id {
+			return q, true
+		}
+	}
+	return VideoQuality{}, false
 }
 
 type YtDlpService struct {
@@ -212,10 +250,12 @@ func (s *YtDlpService) GetVideoInfo(ctx context.Context, video ent.Vod) (*YTDLPV
 }
 
 // GetVideoQualities retrieves the available video qualities for a given video entity using yt-dlp.
-// This returns the raw format IDs as qualities.
+// Format IDs are used as quality IDs. When a SourceProber is configured, the
+// listing lacks a source rendition and the requested quality could use one, a
+// probed source is appended as e.g. "1440p60".
 //
 // Example: [1080p60 1440p60__source_ 360p30 480p30 720p60 audio_only]
-func (s *YtDlpService) GetVideoQualities(ctx context.Context, video ent.Vod) ([]string, error) {
+func (s *YtDlpService) GetVideoQualities(ctx context.Context, video ent.Vod, requested string) ([]VideoQuality, error) {
 	info, err := s.GetVideoInfo(ctx, video)
 	if err != nil {
 		log.Error().Err(err).Msg("error getting video info")
@@ -228,9 +268,17 @@ func (s *YtDlpService) GetVideoQualities(ctx context.Context, video ent.Vod) ([]
 		return nil, fmt.Errorf("video has no formats")
 	}
 
+	qualities := s.qualitiesFromInfo(ctx, video.ID.String(), info, requested)
+	log.Info().Str("video_id", video.ID.String()).Msgf("available qualities: %v", QualityIDs(qualities))
+	return qualities, nil
+}
+
+func (s *YtDlpService) qualitiesFromInfo(ctx context.Context, videoID string, info *YTDLPVideoInfo, requested string) []VideoQuality {
 	// Extract unique qualities from the formats
-	qualities := make(map[string]struct{})
-	for _, format := range info.Formats {
+	unique := make(map[string]struct{})
+	var top *Format
+	for i := range info.Formats {
+		format := &info.Formats[i]
 		if (format.Vbr != nil && *format.Vbr == 0) && (format.ABR != nil && *format.ABR == 0) {
 			// Skip formats without bitrate information
 			continue
@@ -240,19 +288,115 @@ func (s *YtDlpService) GetVideoQualities(ctx context.Context, video ent.Vod) ([]
 			continue
 		}
 		// use formatID as quality
-		qualities[format.FormatID] = struct{}{}
+		unique[format.FormatID] = struct{}{}
+		if format.Height != nil && format.Vcodec != "" && format.Vcodec != "none" &&
+			(top == nil || *format.Height > *top.Height) {
+			top = format
+		}
 	}
 
-	// Convert map keys to a slice
-	qualityList := make([]string, 0, len(qualities))
-	for quality := range qualities {
-		qualityList = append(qualityList, quality)
+	ids := make([]string, 0, len(unique))
+	for id := range unique {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	qualities := make([]VideoQuality, 0, len(ids)+1)
+	for _, id := range ids {
+		qualities = append(qualities, VideoQuality{ID: id})
 	}
 
-	// Sort the qualities slice
-	sort.Strings(qualityList)
-	log.Info().Str("video_id", video.ID.String()).Msgf("available qualities: %v", qualityList)
-	return qualityList, nil
+	if source, ok := s.discoverSource(ctx, videoID, top, ids, requested); ok {
+		qualities = append(qualities, source)
+	}
+	return qualities
+}
+
+var (
+	renditionDirPattern  = regexp.MustCompile(`^\d+p\d*$`)
+	leadingHeightPattern = regexp.MustCompile(`^(\d+)`)
+)
+
+// discoverSource probes the "chunked" rendition next to the highest listed
+// video format. Twitch withholds that rendition from the playlist API in some
+// regions while its CDN still serves it.
+func (s *YtDlpService) discoverSource(ctx context.Context, videoID string, top *Format, ids []string, requested string) (VideoQuality, bool) {
+	if s.Options.SourceProber == nil || top == nil || !couldUseSource(requested, *top.Height) {
+		return VideoQuality{}, false
+	}
+	for _, id := range ids {
+		lower := strings.ToLower(id)
+		if lower == "chunked" || strings.Contains(lower, "source") {
+			return VideoQuality{}, false
+		}
+	}
+	sourceURL, ok := chunkedPlaylistURL(top.URL)
+	if !ok {
+		return VideoQuality{}, false
+	}
+
+	height, fps, err := s.Options.SourceProber.ProbeSource(ctx, sourceURL)
+	if err != nil {
+		log.Warn().Err(err).Str("video_id", videoID).Str("url", sourceURL).Msg("source rendition probe failed")
+		return VideoQuality{}, false
+	}
+	if int64(height) <= *top.Height {
+		log.Debug().Str("video_id", videoID).Int("height", height).Msg("source rendition is not higher than listed formats")
+		return VideoQuality{}, false
+	}
+
+	id := fmt.Sprintf("%dp", height)
+	if fps > 0 {
+		id = fmt.Sprintf("%dp%d", height, fps)
+	}
+	log.Info().Str("video_id", videoID).Str("quality", id).Str("url", sourceURL).Msg("discovered unlisted source rendition")
+	return VideoQuality{ID: id, DirectURL: sourceURL}, true
+}
+
+// couldUseSource reports whether a requested quality could select a rendition
+// taller than the highest listed one.
+func couldUseSource(requested string, topHeight int64) bool {
+	switch strings.ToLower(requested) {
+	case "best", "source":
+		return true
+	}
+	matches := leadingHeightPattern.FindStringSubmatch(requested)
+	if len(matches) < 2 {
+		return false
+	}
+	height, err := strconv.ParseInt(matches[1], 10, 64)
+	return err == nil && height > topHeight
+}
+
+// SourceQuality returns the discovered source rendition, if any.
+func SourceQuality(qualities []VideoQuality) (VideoQuality, bool) {
+	for _, q := range qualities {
+		if q.DirectURL != "" {
+			return q, true
+		}
+	}
+	return VideoQuality{}, false
+}
+
+// chunkedPlaylistURL rewrites a Twitch VOD variant playlist URL such as
+// <base>/1080p60/index-muted-X.m3u8 to <base>/chunked/index-muted-X.m3u8. The
+// playlist filename is kept because muted VODs reference muted segments by it.
+func chunkedPlaylistURL(variantURL string) (string, bool) {
+	u, err := url.Parse(variantURL)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return "", false
+	}
+	dir, file := path.Split(u.Path)
+	if path.Ext(file) != ".m3u8" {
+		return "", false
+	}
+	base, rendition := path.Split(strings.TrimSuffix(dir, "/"))
+	if len(strings.Trim(base, "/")) == 0 || !renditionDirPattern.MatchString(rendition) {
+		return "", false
+	}
+	u.Path = base + "chunked/" + file
+	u.RawPath = ""
+	return u.String(), true
 }
 
 // createYtDlpCommand creates a yt-dlp command with the provided input arguments and cookies.

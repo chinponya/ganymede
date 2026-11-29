@@ -248,19 +248,37 @@ func DownloadTwitchVideo(ctx context.Context, video ent.Vod) error {
 			Value:  config.Get().Parameters.TwitchToken,
 		})
 	}
-	ytdlpSvc := ytdlp.NewYtDlpService(ytdlp.YtDlpOptions{Cookies: ytDlpCookies})
+	ytdlpSvc := ytdlp.NewYtDlpService(ytdlp.YtDlpOptions{
+		Cookies:      ytDlpCookies,
+		SourceProber: ffprobeSourceProber{},
+	})
 
 	// Select the closest quality for the video
-	qualities, err := ytdlpSvc.GetVideoQualities(ctx, video)
+	qualities, err := ytdlpSvc.GetVideoQualities(ctx, video, video.Resolution)
 	if err != nil {
 		return fmt.Errorf("error getting video quality options: %w", err)
 	}
 
-	closestQuality := utils.SelectClosestQuality(video.Resolution, qualities)
+	closestQuality := utils.SelectClosestQuality(video.Resolution, ytdlp.QualityIDs(qualities))
+	// SelectClosestQuality passes named targets through unchanged, which would
+	// send "source" to the extractor's best listed format instead.
+	if source, ok := ytdlp.SourceQuality(qualities); ok && strings.EqualFold(video.Resolution, "source") {
+		closestQuality = source.ID
+	}
 	log.Info().Str("video_id", video.ID.String()).Str("requested_quality", video.Resolution).Msgf("selected closest quality %s", closestQuality)
 
 	// Create yt-dlp quality string
 	qualityString := ytdlpSvc.CreateQualityOption(closestQuality)
+	downloadURL := url
+	// The Twitch auth token is only needed by the Twitch extractor and must not
+	// be sent to the CDN host of a directly downloaded source rendition.
+	useCookies := true
+	if selected, ok := ytdlp.FindQuality(qualities, closestQuality); ok && selected.DirectURL != "" {
+		qualityString = "best"
+		downloadURL = selected.DirectURL
+		useCookies = false
+		log.Info().Str("video_id", video.ID.String()).Str("quality", closestQuality).Str("url", downloadURL).Msg("downloading source rendition directly")
+	}
 
 	// Build output path
 	// yt-dlp will sometimes download two separate files for audio and video
@@ -270,13 +288,13 @@ func DownloadTwitchVideo(ctx context.Context, video ent.Vod) error {
 
 	cmdArgs := twitchVideoDownloadArgs(
 		qualityString,
-		url,
+		downloadURL,
 		fmt.Sprintf("%s.%%(ext)s", tmpVideoDownloadPathNoExt),
 		config.Get().Parameters.YtDlpVideo,
 	)
 
 	// Create yt-dlp command
-	cmd, cookieFile, err := ytdlpSvc.CreateCommand(ctx, cmdArgs, true)
+	cmd, cookieFile, err := ytdlpSvc.CreateCommand(ctx, cmdArgs, useCookies)
 	defer func() {
 		if cookieFile != nil {
 			if err := cookieFile.Close(); err != nil {
@@ -1111,6 +1129,7 @@ func buildPostProcessVideoFFmpegArgs(video ent.Vod, configFfmpegArgs string, nor
 	ffmpegArgs = append(ffmpegArgs, "-movflags", "+faststart")
 
 	ffmpegArgs = append(ffmpegArgs, "-metadata", "title="+video.Title)
+	ffmpegArgs = append(ffmpegArgs, hevcTagArgs(starts, arr)...)
 	ffmpegArgs = append(ffmpegArgs, arr...)
 	ffmpegArgs = appendMediaTimestampArgs(ffmpegArgs, starts, normalizeTimestamps)
 	ffmpegArgs = append(ffmpegArgs, video.TmpVideoConvertPath)

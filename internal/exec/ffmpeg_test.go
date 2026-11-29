@@ -367,3 +367,75 @@ func TestGetFfprobeVideoData_NoFilename(t *testing.T) {
 		t.Errorf("expected no filename error, got: %v", err)
 	}
 }
+
+func TestParseFrameRate(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]int{
+		"60/1":       60,
+		"30000/1001": 30,
+		"60000/1001": 60,
+		"25":         25,
+		"0/0":        0,
+		"":           0,
+		"abc/1":      0,
+		"60/x":       0,
+	}
+	for input, want := range tests {
+		if got := parseFrameRate(input); got != want {
+			t.Errorf("parseFrameRate(%q) = %d, want %d", input, got, want)
+		}
+	}
+}
+
+func TestParseSourceProbe(t *testing.T) {
+	t.Parallel()
+
+	height, fps, err := parseSourceProbe([]byte(`{"streams":[{"codec_name":"hevc","width":2560,"height":1440,"r_frame_rate":"60/1"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if height != 1440 || fps != 60 {
+		t.Fatalf("parseSourceProbe = %d, %d, want 1440, 60", height, fps)
+	}
+
+	for _, out := range []string{`{"streams":[]}`, `{"streams":[{"height":0}]}`, `not json`} {
+		if _, _, err := parseSourceProbe([]byte(out)); err == nil {
+			t.Errorf("parseSourceProbe(%s) returned no error", out)
+		}
+	}
+}
+
+func TestHevcTagArgs(t *testing.T) {
+	t.Parallel()
+
+	hevc := []mediaStreamStart{{Specifier: "a:0", Codec: "aac"}, {Specifier: "v:0", Codec: "hevc"}}
+	h264 := []mediaStreamStart{{Specifier: "v:0", Codec: "h264"}, {Specifier: "a:0", Codec: "aac"}}
+
+	tests := []struct {
+		name   string
+		starts []mediaStreamStart
+		config string
+		tagged bool
+	}{
+		{"hevc stream copy", hevc, "-c:v copy -c:a copy", true},
+		{"hevc no config", hevc, "", true},
+		{"h264", h264, "-c:v copy -c:a copy", false},
+		{"hevc transcoded", hevc, "-c:v libx264 -c:a copy", false},
+		{"hevc vcodec transcoded", hevc, "-vcodec libsvtav1", false},
+		{"hevc global codec transcoded", hevc, "-c libx265", false},
+		{"hevc indexed video transcoded", hevc, "-c:v:0 libx264 -c:a copy", false},
+		{"hevc indexed codec transcoded", hevc, "-codec:v:0 libsvtav1", false},
+		{"hevc stream index transcoded", hevc, "-c:0 libx264", false},
+		{"hevc audio transcoded", hevc, "-c:v copy -c:a libopus", true},
+		{"no streams", nil, "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := hevcTagArgs(tt.starts, strings.Fields(tt.config))
+			if tt.tagged != (len(got) == 2 && got[0] == "-tag:v:0" && got[1] == "hvc1") {
+				t.Fatalf("hevcTagArgs = %v, want tagged=%v", got, tt.tagged)
+			}
+		})
+	}
+}

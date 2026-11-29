@@ -8,6 +8,7 @@ import (
 	osExec "os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/rs/zerolog/log"
 )
@@ -151,6 +152,7 @@ type mediaStreamStart struct {
 	Specifier string
 	Time      float64
 	Anchor    string
+	Codec     string
 }
 
 // Read one packet per stream because HLS metadata may report a segment's start
@@ -197,7 +199,7 @@ func probeMediaStreamStarts(ctx context.Context, path string) ([]mediaStreamStar
 		if err != nil || math.IsNaN(start) || math.IsInf(start, 0) {
 			return nil, fmt.Errorf("no valid first packet timestamp for %s in %s", specifier, path)
 		}
-		starts = append(starts, mediaStreamStart{Specifier: specifier, Time: start, Anchor: anchor})
+		starts = append(starts, mediaStreamStart{Specifier: specifier, Time: start, Anchor: anchor, Codec: stream.CodecName})
 	}
 	return starts, nil
 }
@@ -331,4 +333,92 @@ func GetFfprobeVideoData(ctx context.Context, path string) (*FFprobeJsonData, er
 	}
 
 	return &data, nil
+}
+
+// hevcTagArgs tags stream-copied HEVC as hvc1. Twitch sources use hev1, which
+// Safari refuses to play from MP4 and fMP4 HLS.
+func hevcTagArgs(starts []mediaStreamStart, configArgs []string) []string {
+	if configSetsVideoEncoder(configArgs) {
+		return nil
+	}
+	for _, start := range starts {
+		if start.Specifier == "v:0" && start.Codec == "hevc" {
+			// Limited to v:0 so attached pictures keep their own tag.
+			return []string{"-tag:v:0", "hvc1"}
+		}
+	}
+	return nil
+}
+
+// configSetsVideoEncoder reports whether the arguments may re-encode video.
+// Stream-index specifiers such as "-c:0" are treated as video because the
+// stream type is unknown here.
+func configSetsVideoEncoder(args []string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i+1] == "copy" {
+			continue
+		}
+		name, spec, _ := strings.Cut(strings.TrimPrefix(args[i], "-"), ":")
+		switch name {
+		case "vcodec":
+			return true
+		case "c", "codec":
+			if spec == "" || spec[0] == 'v' || (spec[0] >= '0' && spec[0] <= '9') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+const sourceProbeTimeout = 30 * time.Second
+
+// ffprobeSourceProber reads the first segment of a remote HLS playlist.
+type ffprobeSourceProber struct{}
+
+func (ffprobeSourceProber) ProbeSource(ctx context.Context, playlistURL string) (int, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, sourceProbeTimeout)
+	defer cancel()
+	cmd := osExec.CommandContext(ctx, "ffprobe", "-v", "error",
+		"-select_streams", "v:0",
+		"-show_entries", "stream=height,r_frame_rate",
+		"-of", "json", playlistURL)
+	out, err := cmd.Output()
+	if err != nil {
+		return 0, 0, fmt.Errorf("probe source playlist: %w", err)
+	}
+	return parseSourceProbe(out)
+}
+
+func parseSourceProbe(out []byte) (int, int, error) {
+	var probe FFprobeJsonData
+	if err := json.Unmarshal(out, &probe); err != nil {
+		return 0, 0, fmt.Errorf("parse source probe: %w", err)
+	}
+	if len(probe.Streams) == 0 || probe.Streams[0].Height == nil || *probe.Streams[0].Height <= 0 {
+		return 0, 0, fmt.Errorf("source probe found no video stream")
+	}
+	stream := probe.Streams[0]
+	return int(*stream.Height), parseFrameRate(stream.RFrameRate), nil
+}
+
+// parseFrameRate converts an ffprobe rational such as "30000/1001" to the
+// nearest integer, or 0 when unknown.
+func parseFrameRate(rate string) int {
+	num, den, found := strings.Cut(rate, "/")
+	n, err := strconv.ParseFloat(num, 64)
+	if err != nil {
+		return 0
+	}
+	d := 1.0
+	if found {
+		if d, err = strconv.ParseFloat(den, 64); err != nil || d == 0 {
+			return 0
+		}
+	}
+	fps := math.Round(n / d)
+	if math.IsNaN(fps) || math.IsInf(fps, 0) || fps <= 0 {
+		return 0
+	}
+	return int(fps)
 }

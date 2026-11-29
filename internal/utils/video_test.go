@@ -14,6 +14,11 @@ func TestSelectClosestQuality(t *testing.T) {
 	}{
 		{"best", []string{"chunked", "1080p60", "360p30", "480p30", "720p60", "audio_only"}, "chunked"},
 		{"1440p", []string{"chunked", "360p30", "480p30", "720p60", "audio_only"}, "720p60"},
+		// A probed source rendition is appended after the listed formats.
+		{"1440p", []string{"1080p60", "360p", "480p", "720p60", "Audio_Only", "1440p60"}, "1440p60"},
+		{"1440p60", []string{"1080p60", "360p", "480p", "720p60", "Audio_Only", "1440p60"}, "1440p60"},
+		{"best", []string{"1080p60", "360p", "480p", "720p60", "Audio_Only", "1440p60"}, "1440p60"},
+		{"1080p60", []string{"1080p60", "360p", "480p", "720p60", "Audio_Only", "1440p60"}, "1080p60"},
 		{"1080p", []string{"chunked", "360p30", "480p30", "720p60", "audio_only"}, "720p60"},
 		{"1080p", []string{"chunked", "1080p60", "360p30", "480p30", "720p60", "audio_only"}, "1080p60"},
 		{"1080p60", []string{"chunked", "1080p60", "360p30", "480p30", "720p60", "audio_only"}, "1080p60"},

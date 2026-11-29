@@ -307,6 +307,34 @@ func TestPostProcessVideoFFmpegArgsIncludesTitleMetadata(t *testing.T) {
 	}
 }
 
+func TestPostProcessVideoFFmpegArgsTagsHEVCAsHvc1(t *testing.T) {
+	t.Parallel()
+
+	video := ent.Vod{
+		TmpVideoDownloadPath: "/tmp/input.mp4",
+		TmpVideoConvertPath:  "/tmp/output.mp4",
+	}
+	hevc := []mediaStreamStart{{Specifier: "v:0", Codec: "hevc"}, {Specifier: "a:0", Codec: "aac"}}
+	h264 := []mediaStreamStart{{Specifier: "v:0", Codec: "h264"}, {Specifier: "a:0", Codec: "aac"}}
+
+	args := postProcessVideoFFmpegArgs(video, "-c:v copy -tag:v hev1", hevc)
+	tag := slices.Index(args, "hvc1")
+	userTag := slices.Index(args, "hev1")
+	if tag < 1 || args[tag-1] != "-tag:v:0" {
+		t.Fatalf("HEVC post-process arguments are not tagged hvc1: %v", args)
+	}
+	if userTag < tag {
+		t.Fatalf("configured tag must follow the default so it can override it: %v", args)
+	}
+	if args[len(args)-1] != video.TmpVideoConvertPath {
+		t.Fatalf("last FFmpeg argument = %q, want output path", args[len(args)-1])
+	}
+
+	if args := postProcessVideoFFmpegArgs(video, "-c:v copy -c:a copy", h264); slices.Contains(args, "hvc1") {
+		t.Fatalf("H.264 post-process arguments must not be retagged: %v", args)
+	}
+}
+
 func TestNormalizedFFmpegArgsUseSharedTimeline(t *testing.T) {
 	t.Parallel()
 
