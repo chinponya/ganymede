@@ -338,16 +338,45 @@ func GetFfprobeVideoData(ctx context.Context, path string) (*FFprobeJsonData, er
 // hevcTagArgs tags stream-copied HEVC as hvc1. Twitch sources use hev1, which
 // Safari refuses to play from MP4 and fMP4 HLS.
 func hevcTagArgs(starts []mediaStreamStart, configArgs []string) []string {
-	if configSetsVideoEncoder(configArgs) {
-		return nil
-	}
 	for _, start := range starts {
-		if start.Specifier == "v:0" && start.Codec == "hevc" {
-			// Limited to v:0 so attached pictures keep their own tag.
-			return []string{"-tag:v:0", "hvc1"}
+		if start.Specifier == "v:0" {
+			return hvc1TagArgs(start.Codec == "hevc", configArgs)
 		}
 	}
 	return nil
+}
+
+// hvc1TagArgs must only be given isHEVC=true for HEVC input: ffmpeg refuses to
+// write any other video codec with an hvc1 tag.
+func hvc1TagArgs(isHEVC bool, configArgs []string) []string {
+	if !isHEVC || configSetsVideoEncoder(configArgs) {
+		return nil
+	}
+	// Limited to v:0 so attached pictures keep their own tag.
+	return []string{"-tag:v:0", "hvc1"}
+}
+
+const liveCodecProbeTimeout = 15 * time.Second
+
+// probeVideoCodec returns the codec name of the first video stream at uri.
+func probeVideoCodec(ctx context.Context, uri string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, liveCodecProbeTimeout)
+	defer cancel()
+	out, err := osExec.CommandContext(ctx, "ffprobe", "-v", "error",
+		"-select_streams", "v:0",
+		"-show_entries", "stream=codec_name",
+		"-of", "json", uri).Output()
+	if err != nil {
+		return "", fmt.Errorf("probe video codec: %w", err)
+	}
+	var probe FFprobeJsonData
+	if err := json.Unmarshal(out, &probe); err != nil {
+		return "", fmt.Errorf("parse video codec probe: %w", err)
+	}
+	if len(probe.Streams) == 0 || probe.Streams[0].CodecName == "" {
+		return "", fmt.Errorf("video codec probe found no video stream")
+	}
+	return probe.Streams[0].CodecName, nil
 }
 
 // configSetsVideoEncoder reports whether the arguments may re-encode video.

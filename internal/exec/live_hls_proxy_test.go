@@ -359,7 +359,7 @@ func TestLiveHLSProxyRecoversStalledMediaDuringCapture(t *testing.T) {
 		t.Fatal(err)
 	}
 	output := filepath.Join(outputDir, "capture-video.m3u8")
-	args := buildLiveHlsCaptureFFmpegArgs(input, output, filepath.Join(outputDir, "capture_segment%06d.m4s"), "capture_init.mp4", false, "-c:v copy -c:a copy", false)
+	args := buildLiveHlsCaptureFFmpegArgs(input, output, filepath.Join(outputDir, "capture_segment%06d.m4s"), "capture_init.mp4", false, false, "-c:v copy -c:a copy", false)
 	cmd := osExec.CommandContext(t.Context(), "ffmpeg", args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("capture: %v\n%s", err, out)
@@ -658,7 +658,7 @@ func TestLiveHLSProxyRecoversInitializationDuringCapture(t *testing.T) {
 		t.Fatal(err)
 	}
 	output := filepath.Join(outputDir, "capture-video.m3u8")
-	args := buildLiveHlsCaptureFFmpegArgs(input, output, filepath.Join(outputDir, "capture_segment%06d.m4s"), "capture_init.mp4", false, "-c:v copy -c:a copy", false)
+	args := buildLiveHlsCaptureFFmpegArgs(input, output, filepath.Join(outputDir, "capture_segment%06d.m4s"), "capture_init.mp4", false, false, "-c:v copy -c:a copy", false)
 	cmd := osExec.CommandContext(t.Context(), "ffmpeg", args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("capture: %v\n%s", err, out)
@@ -690,7 +690,7 @@ func TestLiveHLSProxyRecoversInitializationDuringCapture(t *testing.T) {
 		t.Fatal(err)
 	}
 	partialPlaylist := filepath.Join(failedDir, "capture-video.m3u8")
-	args = buildLiveHlsCaptureFFmpegArgs(failedInput, partialPlaylist, filepath.Join(failedDir, "capture_segment%06d.m4s"), "capture_init.mp4", false, "-c:v copy -c:a copy", false)
+	args = buildLiveHlsCaptureFFmpegArgs(failedInput, partialPlaylist, filepath.Join(failedDir, "capture_segment%06d.m4s"), "capture_init.mp4", false, false, "-c:v copy -c:a copy", false)
 	cmd = osExec.Command("ffmpeg", args...)
 	var captureLog bytes.Buffer
 	cmd.Stderr = &captureLog

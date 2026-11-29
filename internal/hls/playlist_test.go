@@ -396,3 +396,24 @@ func TestLiveCaptureIDPrefersImmutableStreamID(t *testing.T) {
 		t.Fatalf("LiveCaptureID without stream ID = %q, want vod999", got)
 	}
 }
+
+func TestIsHEVCCodecs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		codecs []string
+		want   bool
+	}{
+		{[]string{"hvc1.1.2.L150.90", "mp4a.40.2"}, true},
+		{[]string{"mp4a.40.2", " HEV1.1.6.L153.90 "}, true},
+		{[]string{"avc1.64002A", "mp4a.40.2"}, false},
+		{[]string{"av01.0.12M.08", "mp4a.40.2"}, false},
+		{[]string{"mp4a.40.2"}, false},
+		{nil, false},
+	}
+	for _, tt := range tests {
+		if got := IsHEVCCodecs(tt.codecs); got != tt.want {
+			t.Errorf("IsHEVCCodecs(%v) = %v, want %v", tt.codecs, got, tt.want)
+		}
+	}
+}

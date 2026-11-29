@@ -288,7 +288,7 @@ func TestLiveFmp4CapturePipelineE2E(t *testing.T) {
 	}
 	args := buildLiveHlsCaptureFFmpegArgs(
 		inputURI, playlistPath, segmentPattern, initFilename,
-		false, "-c:v copy -c:a copy", false,
+		false, false, "-c:v copy -c:a copy", false,
 	)
 	joined := strings.Join(args, " ")
 	for _, want := range []string{"-hls_segment_type", "fmp4", "-bsf:a", "aac_adtstoasc", "temp_file", ".m4s"} {

@@ -3,14 +3,18 @@ package exec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/zibbp/ganymede/ent"
 )
 
 // createDummyVideo creates a small test video file using ffmpeg.
@@ -437,5 +441,94 @@ func TestHevcTagArgs(t *testing.T) {
 				t.Fatalf("hevcTagArgs = %v, want tagged=%v", got, tt.tagged)
 			}
 		})
+	}
+}
+
+func TestLiveVariantIsHEVC(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		codecs    []string
+		probed    string
+		probeErr  error
+		want      bool
+		wantProbe bool
+	}{
+		{"declared hevc confirmed", []string{"hvc1.1.2.L150.90", "mp4a.40.2"}, "hevc", nil, true, true},
+		{"declared hevc preroll h264", []string{"hev1.1.6.L153.90", "mp4a.40.2"}, "h264", nil, false, true},
+		{"declared hevc probe failure", []string{"hvc1.1.2.L150.90"}, "", errors.New("timeout"), false, true},
+		{"missing codecs probed hevc", nil, "hevc", nil, true, true},
+		{"missing codecs probed h264", nil, "h264", nil, false, true},
+		{"declared h264", []string{"avc1.64002A", "mp4a.40.2"}, "hevc", nil, false, false},
+		{"declared av1", []string{"av01.0.12M.08", "mp4a.40.2"}, "hevc", nil, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			probed := false
+			probe := func(_ context.Context, uri string) (string, error) {
+				probed = true
+				if uri != "https://example.com/hevc.m3u8" {
+					t.Errorf("probe uri = %q", uri)
+				}
+				return tt.probed, tt.probeErr
+			}
+
+			got := liveVariantIsHEVC(t.Context(), "vod", liveVariant{uri: "https://example.com/hevc.m3u8", codecs: tt.codecs}, probe)
+
+			if got != tt.want || probed != tt.wantProbe {
+				t.Fatalf("liveVariantIsHEVC = %v (probed %v), want %v (probed %v)", got, probed, tt.want, tt.wantProbe)
+			}
+		})
+	}
+}
+
+func TestLiveHlsCaptureFFmpegArgsTagHEVC(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		audioOnly bool
+		hevc      bool
+		config    string
+		tagged    bool
+	}{
+		{"hevc stream copy", false, true, "-c:v copy -c:a copy", true},
+		{"h264", false, false, "-c:v copy -c:a copy", false},
+		{"hevc audio only", true, true, "-c:v copy -c:a copy", false},
+		{"hevc transcoded", false, true, "-c:v libx264 -c:a copy", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := buildLiveHlsCaptureFFmpegArgs("http://127.0.0.1/in.m3u8", "/tmp/out.m3u8", "/tmp/seg%06d.m4s", "init.mp4", tt.audioOnly, tt.hevc, tt.config, false)
+			tag := slices.Index(args, "-tag:v:0")
+			if tt.tagged != (tag >= 0 && tag+1 < len(args) && args[tag+1] == "hvc1") {
+				t.Fatalf("capture args tagged=%v, want %v: %v", tag >= 0, tt.tagged, args)
+			}
+			if config := strings.Fields(tt.config); tt.tagged && len(config) > 0 {
+				if configIndex := slices.Index(args, config[0]); configIndex < 0 || tag > configIndex {
+					t.Fatalf("hvc1 tag must precede configured arguments: %v", args)
+				}
+			}
+		})
+	}
+}
+
+func TestHlsToMp4FFmpegArgsTagHEVC(t *testing.T) {
+	t.Parallel()
+
+	video := ent.Vod{Title: "live"}
+	hevc := []mediaStreamStart{{Specifier: "a:0", Codec: "aac"}, {Specifier: "v:0", Codec: "hevc"}}
+	h264 := []mediaStreamStart{{Specifier: "v:0", Codec: "h264"}}
+
+	args := buildHlsToMp4FFmpegArgs(video, "/tmp/in.m3u8", "/tmp/out.mp4", "-c:v copy", false, hevc)
+	if tag := slices.Index(args, "-tag:v:0"); tag < 0 || args[tag+1] != "hvc1" {
+		t.Fatalf("HEVC export arguments are not tagged hvc1: %v", args)
+	}
+	if args[len(args)-1] != "/tmp/out.mp4" {
+		t.Fatalf("last FFmpeg argument = %q, want export path", args[len(args)-1])
+	}
+	if args := buildHlsToMp4FFmpegArgs(video, "/tmp/in.m3u8", "/tmp/out.mp4", "-c:v copy", false, h264); slices.Contains(args, "hvc1") {
+		t.Fatalf("H.264 export arguments must not be retagged: %v", args)
 	}
 }

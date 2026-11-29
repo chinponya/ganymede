@@ -126,7 +126,8 @@ func appendFFmpegLiveOutputStreamArgs(args []string, audioOnly bool) []string {
 }
 
 // buildLiveHlsCaptureFFmpegArgs returns ffmpeg args for live HLS (fmp4) capture.
-func buildLiveHlsCaptureFFmpegArgs(inputURI, playlistPath, segmentPattern, initFilename string, audioOnly bool, configFfmpegArgs string, monitorStalls bool) []string {
+// hevcVideo must reflect the selected variant's declared codecs.
+func buildLiveHlsCaptureFFmpegArgs(inputURI, playlistPath, segmentPattern, initFilename string, audioOnly, hevcVideo bool, configFfmpegArgs string, monitorStalls bool) []string {
 	ffmpegArgs := []string{
 		"-y",
 		"-hide_banner",
@@ -150,8 +151,10 @@ func buildLiveHlsCaptureFFmpegArgs(inputURI, playlistPath, segmentPattern, initF
 	)
 	ffmpegArgs = appendFFmpegLiveOutputStreamArgs(ffmpegArgs, audioOnly)
 
+	configArgs := strings.Fields(configFfmpegArgs)
+	ffmpegArgs = append(ffmpegArgs, hvc1TagArgs(hevcVideo && !audioOnly, configArgs)...)
 	// Append user-defined (global) params before outputs
-	ffmpegArgs = append(ffmpegArgs, strings.Fields(configFfmpegArgs)...)
+	ffmpegArgs = append(ffmpegArgs, configArgs...)
 
 	return append(ffmpegArgs,
 		"-start_number", "0",
@@ -344,6 +347,27 @@ func DownloadTwitchVideo(ctx context.Context, video ent.Vod) error {
 	return nil
 }
 
+type liveVariant struct {
+	uri    string
+	codecs []string
+}
+
+// liveVariantIsHEVC decides whether a live capture may tag its video hvc1.
+// Declared CODECS can only rule HEVC out: proxies may omit them, and an
+// H.264 preroll ad inside an HEVC variant would make ffmpeg reject the tag.
+// The probe reads the segments the capture is about to start from.
+func liveVariantIsHEVC(ctx context.Context, videoID string, variant liveVariant, probe func(context.Context, string) (string, error)) bool {
+	if len(variant.codecs) > 0 && !hls.IsHEVCCodecs(variant.codecs) {
+		return false
+	}
+	codec, err := probe(ctx, variant.uri)
+	if err != nil {
+		log.Warn().Err(err).Str("video_id", videoID).Msg("live video codec probe failed; capturing without hvc1 tag")
+		return false
+	}
+	return codec == "hevc"
+}
+
 func DownloadTwitchLiveVideo(ctx context.Context, video ent.Vod, channel ent.Channel, startChat chan bool) error {
 	video.Edges.Channel = &channel
 	env := config.GetEnvConfig()
@@ -417,14 +441,14 @@ func DownloadTwitchLiveVideo(ctx context.Context, video ent.Vod, channel ent.Cha
 	}
 
 	qualities := make([]string, 0, len(masterPlaylist.Variants))
-	qualitiesURI := make(map[string]string, len(masterPlaylist.Variants))
+	variants := make(map[string]liveVariant, len(masterPlaylist.Variants))
 	for _, variant := range masterPlaylist.Variants {
 		qualities = append(qualities, variant.Video)
-		qualitiesURI[variant.Video] = variant.URI
+		variants[variant.Video] = liveVariant{uri: variant.URI, codecs: variant.Codecs}
 	}
 	log.Debug().Strs("available_qualities", qualities).Msg("available stream qualities")
-	for b, a := range qualitiesURI {
-		log.Debug().Str("quality", b).Str("quality_uri", a).Msg("quality uri")
+	for quality, variant := range variants {
+		log.Debug().Str("quality", quality).Str("quality_uri", variant.uri).Strs("codecs", variant.codecs).Msg("quality uri")
 	}
 
 	closestQuality := utils.SelectClosestQuality(video.Resolution, qualities)
@@ -435,6 +459,9 @@ func DownloadTwitchLiveVideo(ctx context.Context, video ent.Vod, channel ent.Cha
 	}
 
 	audioOnly := closestQuality == "audio_only"
+	selected := variants[closestQuality]
+	hevcVideo := !audioOnly && liveVariantIsHEVC(ctx, video.ID.String(), selected, probeVideoCodec)
+	log.Info().Str("video_id", video.ID.String()).Str("quality", closestQuality).Strs("codecs", selected.codecs).Bool("hevc", hevcVideo).Msg("selected live variant")
 
 	// Live temp capture is HLS (fmp4); MP4 is exported later if configured.
 	if err := utils.CreateDirectory(video.TmpVideoHlsPath); err != nil {
@@ -447,7 +474,7 @@ func DownloadTwitchLiveVideo(ctx context.Context, video ent.Vod, channel ent.Cha
 		return err
 	}
 	defer recoveryProxy.Close()
-	inputURI, err := recoveryProxy.playlistURL(qualitiesURI[closestQuality])
+	inputURI, err := recoveryProxy.playlistURL(selected.uri)
 	if err != nil {
 		return fmt.Errorf("prepare live HLS source: %w", err)
 	}
@@ -457,6 +484,7 @@ func DownloadTwitchLiveVideo(ctx context.Context, video ent.Vod, channel ent.Cha
 		filepath.Join(video.TmpVideoHlsPath, captureID+"_segment%06d.m4s"),
 		fmt.Sprintf("%s_init.mp4", captureID),
 		audioOnly,
+		hevcVideo,
 		config.Get().Parameters.VideoConvert,
 		monitorStalls,
 	)
@@ -770,7 +798,9 @@ func ConvertVideoToHLS(ctx context.Context, video ent.Vod) error {
 
 func buildHlsToMp4FFmpegArgs(video ent.Vod, playlistPath, exportPath, configFfmpegArgs string, normalizeTimestamps bool, starts []mediaStreamStart) []string {
 	args := []string{"-y", "-hide_banner", "-i", playlistPath, "-map", "0", "-dn", "-ignore_unknown", "-c", "copy", "-f", "mp4", "-avoid_negative_ts", "make_non_negative", "-movflags", "+faststart", "-metadata", "title=" + video.Title}
-	args = append(args, strings.Fields(configFfmpegArgs)...)
+	configArgs := strings.Fields(configFfmpegArgs)
+	args = append(args, hevcTagArgs(starts, configArgs)...)
+	args = append(args, configArgs...)
 	args = appendMediaTimestampArgs(args, starts, normalizeTimestamps)
 	return append(args, exportPath)
 }

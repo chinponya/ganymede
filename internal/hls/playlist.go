@@ -418,10 +418,23 @@ func isAudioOnlyVariant(attrs primitives.Attributes) bool {
 	return true
 }
 
+// IsHEVCCodecs reports whether HLS CODECS values declare HEVC video.
+func IsHEVCCodecs(codecs []string) bool {
+	for _, codec := range codecs {
+		if isHEVCCodec(strings.ToLower(strings.TrimSpace(codec))) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHEVCCodec(codec string) bool {
+	return strings.HasPrefix(codec, "hvc") || strings.HasPrefix(codec, "hev")
+}
+
 func isVideoCodec(codec string) bool {
 	return strings.HasPrefix(codec, "avc") ||
-		strings.HasPrefix(codec, "hvc") ||
-		strings.HasPrefix(codec, "hev") ||
+		isHEVCCodec(codec) ||
 		strings.HasPrefix(codec, "av01") ||
 		strings.HasPrefix(codec, "vp09") ||
 		strings.HasPrefix(codec, "vp8")
